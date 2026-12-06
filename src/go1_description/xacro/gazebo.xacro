@@ -5,12 +5,14 @@
          Replaces libgazebo_ros_control.so. It starts the controller manager
          and reads the controller YAML. The joints it drives are declared in
          ros2_control.xacro. -->
+    <xacro:unless value="$(arg HARDWARE)">
     <gazebo>
         <plugin filename="gz_ros2_control-system"
                 name="gz_ros2_control::GazeboSimROS2ControlPlugin">
             <parameters>$(find go1_description)/config/robot_control.yaml</parameters>
         </plugin>
     </gazebo>
+    </xacro:unless>
 
     <!-- Removed Gazebo Classic plugins (they do not exist in Gazebo Harmonic):
            libLinkPlot3DPlugin.so         3D trajectory plot

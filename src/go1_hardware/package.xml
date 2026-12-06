@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>go1_hardware</name>
+  <version>0.1.0</version>
+  <description>ROS 2 control hardware interface for Unitree Go1 using Unitree Legged SDK 3.8.</description>
+  <maintainer email="laikago@unitree.cc">Unitree Go1 project</maintainer>
+  <license>BSD-3-Clause</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>hardware_interface</depend>
+  <depend>pluginlib</depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <exec_depend>controller_manager</exec_depend>
+  <exec_depend>go1_description</exec_depend>
+  <exec_depend>go1_gazebo</exec_depend>
+  <exec_depend>joint_state_broadcaster</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+  <exec_depend>xacro</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

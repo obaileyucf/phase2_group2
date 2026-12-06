@@ -1,0 +1,7 @@
+<library path="go1_sdk_system">
+  <class name="go1_hardware/Go1SdkSystem"
+         type="go1_hardware::Go1SdkSystem"
+         base_class_type="hardware_interface::SystemInterface">
+    <description>Go1 12-joint low-level SDK interface. Writes are disabled unless allow_actuation is true.</description>
+  </class>
+</library>

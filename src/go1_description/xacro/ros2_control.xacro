@@ -19,7 +19,31 @@
         </joint>
     </xacro:macro>
 
-    <xacro:macro name="go1_ros2_control">
+    <xacro:macro name="go1_ros2_control" params="hardware:=false robot_ip:='192.168.123.10' allow_actuation:=false">
+      <xacro:if value="${hardware}">
+        <ros2_control name="Go1Hardware" type="system">
+            <hardware>
+                <plugin>go1_hardware/Go1SdkSystem</plugin>
+                <param name="robot_ip">${robot_ip}</param>
+                <param name="local_port">8090</param>
+                <param name="target_port">8007</param>
+                <param name="allow_actuation">${allow_actuation}</param>
+            </hardware>
+            <xacro:go1_joint joint="FR_hip_joint"   init="0.0"/>
+            <xacro:go1_joint joint="FR_thigh_joint" init="0.0"/>
+            <xacro:go1_joint joint="FR_calf_joint"  init="0.0"/>
+            <xacro:go1_joint joint="FL_hip_joint"   init="0.0"/>
+            <xacro:go1_joint joint="FL_thigh_joint" init="0.0"/>
+            <xacro:go1_joint joint="FL_calf_joint"  init="0.0"/>
+            <xacro:go1_joint joint="RR_hip_joint"   init="0.0"/>
+            <xacro:go1_joint joint="RR_thigh_joint" init="0.0"/>
+            <xacro:go1_joint joint="RR_calf_joint"  init="0.0"/>
+            <xacro:go1_joint joint="RL_hip_joint"   init="0.0"/>
+            <xacro:go1_joint joint="RL_thigh_joint" init="0.0"/>
+            <xacro:go1_joint joint="RL_calf_joint"  init="0.0"/>
+        </ros2_control>
+      </xacro:if>
+      <xacro:unless value="${hardware}">
         <ros2_control name="GazeboSimSystem" type="system">
             <hardware>
                 <plugin>gz_ros2_control/GazeboSimSystem</plugin>
@@ -57,6 +81,7 @@
                 <state_interface name="linear_acceleration.z"/>
             </sensor>
         </ros2_control>
+      </xacro:unless>
     </xacro:macro>
 
 </robot>

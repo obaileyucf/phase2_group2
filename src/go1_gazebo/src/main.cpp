@@ -37,6 +37,19 @@ int main(int argc, char **argv)
         "gait", "trot", gaitParameter
     );
 
+    rcl_interfaces::msg::ParameterDescriptor platformParameter;
+    platformParameter.description = "Control gains: gazebo or real.";
+    platformParameter.read_only = true;
+    const auto platform = node->declare_parameter<std::string>(
+        "platform", "gazebo", platformParameter
+    );
+    if (platform != "gazebo" && platform != "real")
+    {
+        RCLCPP_ERROR(node->get_logger(), "Unknown platform '%s'. Choose gazebo or real.", platform.c_str());
+        rclcpp::shutdown();
+        return 2;
+    }
+
     GaitProfile profile{};
 
     if (gait == "walk")
@@ -75,7 +88,7 @@ int main(int argc, char **argv)
 
     CtrlComponents ctrlComp(ioInter, node, profile);
 
-    ctrlComp.ctrlPlatform = CtrlPlatform::GAZEBO;
+    ctrlComp.ctrlPlatform = platform == "real" ? CtrlPlatform::REALROBOT : CtrlPlatform::GAZEBO;
 
     constexpr auto controlPeriod = 2ms;
     ctrlComp.dt =
