@@ -24,12 +24,7 @@ int main(int argc, char **argv)
 
     rclcpp::init(argc, argv);
 
-    auto node = std::make_shared<rclcpp::Node>(
-        "unitree_gazebo_servo",
-        rclcpp::NodeOptions().parameter_overrides({
-            rclcpp::Parameter("use_sim_time", true)
-        })
-    );
+    auto node = std::make_shared<rclcpp::Node>("unitree_gazebo_servo");
 
     rcl_interfaces::msg::ParameterDescriptor gaitParameter;
     gaitParameter.description =
@@ -138,6 +133,13 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    // Gazebo uses /clock by default. A real robot uses wall time.
+    const auto &overrides = node->get_node_parameters_interface()->get_parameter_overrides();
+    if (overrides.find("use_sim_time") == overrides.end())
+    {
+        node->set_parameter(rclcpp::Parameter("use_sim_time", platform == "gazebo"));
+    }
+
     auto *ioInter = new IOROS(node, sequenceMode);
 
     CtrlComponents ctrlComp(ioInter, node, profile);
@@ -187,7 +189,12 @@ int main(int argc, char **argv)
             }
             else
             {
-                ioInter->sendZeroCommand();
+                if (platform == "gazebo")
+                {
+                    ioInter->sendZeroCommand();
+                }
+                RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000,
+                    "Waiting for fresh joint and IMU feedback; keyboard state transitions are paused.");
             }
         }
     );

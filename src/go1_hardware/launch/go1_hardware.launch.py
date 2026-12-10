@@ -11,12 +11,19 @@ from launch_ros.actions import Node
 def setup(context):
     description_share = get_package_share_directory("go1_description")
     hardware_share = get_package_share_directory("go1_hardware")
+    local_ros = LaunchConfiguration("local_ros").perform(context).lower() == "true"
+    ros_env = {}
+    if local_ros:
+        ros_env = {
+            "RMW_IMPLEMENTATION": "rmw_fastrtps_cpp",
+            "ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST",
+            "FASTDDS_DEFAULT_PROFILES_FILE": os.path.join(hardware_share, "config", "local_dds.xml"),
+            "FASTRTPS_DEFAULT_PROFILES_FILE": os.path.join(hardware_share, "config", "local_dds.xml"),
+        }
     robot_ip = LaunchConfiguration("robot_ip").perform(context)
     allow_actuation = LaunchConfiguration("allow_actuation").perform(context)
     activate_hardware = LaunchConfiguration("activate_hardware").perform(context).lower() == "true"
     start_effort_controller = LaunchConfiguration("start_effort_controller").perform(context).lower() == "true"
-    if activate_hardware and allow_actuation.lower() != "true":
-        raise RuntimeError("activate_hardware requires allow_actuation:=true because Go1 state feedback uses the low-level SDK exchange loop")
     if start_effort_controller and not activate_hardware:
         raise RuntimeError("start_effort_controller requires activate_hardware:=true")
 
@@ -26,26 +33,31 @@ def setup(context):
             "HARDWARE": "true",
             "ROBOT_IP": robot_ip,
             "ALLOW_ACTUATION": allow_actuation,
+            "TEST_TORQUE_LIMIT": LaunchConfiguration("test_torque_limit").perform(context),
         },
     ).toxml()
     params = os.path.join(hardware_share, "config", "hardware_controllers.yaml")
 
     nodes = [
         Node(
+            additional_env=ros_env,
             package="robot_state_publisher",
             executable="robot_state_publisher",
             parameters=[{"robot_description": robot_description, "use_sim_time": False}],
             output="screen",
         ),
         Node(
+            additional_env=ros_env,
             package="controller_manager",
             executable="ros2_control_node",
-            parameters=[{"robot_description": robot_description}, params],
+            parameters=[params],
+            remappings=[("robot_description", "/robot_description")],
             output="screen",
         ),
     ]
     if activate_hardware:
         nodes.append(Node(
+            additional_env=ros_env,
             package="controller_manager",
             executable="spawner",
             arguments=["joint_state_broadcaster", "--controller-manager", "/controller_manager"],
@@ -53,6 +65,7 @@ def setup(context):
         ))
     if activate_hardware and start_effort_controller:
         nodes.append(Node(
+            additional_env=ros_env,
             package="controller_manager",
             executable="spawner",
             arguments=["go1_effort_controller", "--controller-manager", "/controller_manager"],
@@ -63,10 +76,14 @@ def setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("local_ros", default_value="false",
+                              description="Use loopback Fast DDS for ROS nodes on this computer (helps WSL mirrored networking)."),
+        DeclareLaunchArgument("test_torque_limit", default_value="0.5",
+                              description="Per-joint commanded torque cap in Nm for supported hardware testing."),
         DeclareLaunchArgument("robot_ip", default_value="192.168.123.10"),
         DeclareLaunchArgument(
             "allow_actuation", default_value="false",
-            description="Explicitly permit the low-level SDK write loop; this can affect the robot.",
+            description="Permit outbound low-level motor packets. False keeps the hardware interface read-only.",
         ),
         DeclareLaunchArgument(
             "activate_hardware", default_value="false",
@@ -74,7 +91,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             "start_effort_controller", default_value="false",
-            description="Also activate the torque controller; requires activate_hardware and allow_actuation:=true.",
+            description="Activate the torque controller; requires activate_hardware:=true. Motor output separately requires allow_actuation:=true.",
         ),
         OpaqueFunction(function=setup),
     ])
