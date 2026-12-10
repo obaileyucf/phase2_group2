@@ -16,8 +16,8 @@ constexpr std::array<const char *, 12> jointNames{
 constexpr std::size_t fieldsPerJoint = 5;
 }
 
-IOROS::IOROS(const rclcpp::Node::SharedPtr &node)
-    : _node(node), _keyboard(new KeyBoard()){
+IOROS::IOROS(const rclcpp::Node::SharedPtr &node, bool gaitSequence)
+    : _node(node), _keyboard(new KeyBoard(gaitSequence)){
     cmdPanel = _keyboard;
     const auto feedbackQos = rclcpp::SensorDataQoS().keep_last(1);
     _joints = node->create_subscription<sensor_msgs::msg::JointState>(

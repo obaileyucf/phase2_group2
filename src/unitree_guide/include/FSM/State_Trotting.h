@@ -24,6 +24,17 @@ private:
     virtual void getUserCmd();
     void calcBalanceKp();
     bool checkStepOrNot();
+    bool sequenceEnabled() const;
+    void updateGaitSequence();
+    double brakeGaitSequence();
+    bool applyGaitShift(std::size_t stage, bool braking);
+    bool readyToStand() const;
+
+    enum class SequenceMotion { Standing, Moving, Braking, PassiveRequested };
+    std::size_t _gaitStage = 0;
+    SequenceMotion _sequenceMotion = SequenceMotion::Standing;
+    bool _shiftPending = false;
+    double _filteredForwardSpeed = 0.0;
 
     GaitGenerator *_gait;
     Estimator *_est;

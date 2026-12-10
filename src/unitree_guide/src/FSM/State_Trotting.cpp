@@ -3,6 +3,7 @@
 ***********************************************************************/
 #include "FSM/State_Trotting.h"
 #include <algorithm>
+#include <limits>
 #include <iomanip>
 
 State_Trotting::State_Trotting(CtrlComponents *ctrlComp)
@@ -52,6 +53,17 @@ void State_Trotting::enter(){
     _Rd = rotz(_yawCmd);
     _wCmdGlobal.setZero();
 
+    if(sequenceEnabled()){
+        _gaitStage = 0;
+        _sequenceMotion = SequenceMotion::Standing;
+        _shiftPending = false;
+        _filteredForwardSpeed = 0.0;
+        const auto &first = _ctrlComp->gaitSequence->front().profile;
+        _ctrlComp->waveGen->resetProfile(first);
+        _stateNameString = first.stateName;
+        _gaitHeight = first.swingHeight;
+    }
+
     _ctrlComp->ioInter->zeroCmdPanel();
     _gait->restart();
 }
@@ -62,7 +74,8 @@ void State_Trotting::exit(){
 }
 
 FSMStateName State_Trotting::checkChange(){
-    if(_lowState->userCmd == UserCommand::L2_B){
+    if(_lowState->userCmd == UserCommand::L2_B
+        || _sequenceMotion == SequenceMotion::PassiveRequested){
         return FSMStateName::PASSIVE;
     }
     else if(_lowState->userCmd == UserCommand::L2_A){
@@ -87,6 +100,9 @@ void State_Trotting::run(){
     _userValue = _lowState->userValue;
 
     getUserCmd();
+    if(sequenceEnabled()){
+        updateGaitSequence();
+    }
     calcCmd();
 
     _gait->setGait(_vCmdGlobal.segment(0,2), _wCmdGlobal(2), _gaitHeight);
@@ -95,7 +111,11 @@ void State_Trotting::run(){
     calcTau();
     calcQQd();
 
-    if(checkStepOrNot()){
+    const bool settling = sequenceEnabled()
+        && (_sequenceMotion == SequenceMotion::Standing
+            || _sequenceMotion == SequenceMotion::PassiveRequested
+            || (_sequenceMotion == SequenceMotion::Braking && readyToStand()));
+    if(!settling && checkStepOrNot()){
         _ctrlComp->setStartWave();
     }else{
         _ctrlComp->setAllStance();
@@ -113,6 +133,138 @@ void State_Trotting::run(){
         }
     }
 
+}
+
+bool State_Trotting::sequenceEnabled() const{
+    return _stateName == FSMStateName::TROTTING && _ctrlComp->gaitSequence.has_value();
+}
+
+bool State_Trotting::readyToStand() const{
+    return _gaitStage == 0 && std::abs(_vCmdLongitudinal) < 0.03
+        && _velBody.head<2>().norm() < 0.10;
+}
+
+void State_Trotting::updateGaitSequence(){
+    const auto &stages = *_ctrlComp->gaitSequence;
+    const double measured = (_G2B_RotMat * _velBody)(0);
+    const double factor = _ctrlComp->dt / (0.10 + _ctrlComp->dt);
+    _filteredForwardSpeed += factor * (measured - _filteredForwardSpeed);
+
+    const auto command = _lowState->userCmd;
+    if(command == UserCommand::L2_A || command == UserCommand::L2_B){
+        _shiftPending = false;
+        _vCmdBody(0) = 0.0;
+        return;
+    }
+
+    if(command == UserCommand::GAIT_STOP){
+        _shiftPending = false;
+        if(_sequenceMotion == SequenceMotion::Standing){
+            _sequenceMotion = SequenceMotion::PassiveRequested;
+        }else if(_sequenceMotion == SequenceMotion::Moving){
+            _sequenceMotion = SequenceMotion::Braking;
+            RCLCPP_INFO(_ctrlComp->node->get_logger(), "Stopping through the slower gaits.");
+        }
+    }
+
+    if(_sequenceMotion == SequenceMotion::Braking){
+        _vCmdBody(0) = brakeGaitSequence();
+        if(readyToStand() && _contact->sum() == 4){
+            _sequenceMotion = SequenceMotion::Standing;
+            RCLCPP_INFO(_ctrlComp->node->get_logger(), "Standing. W starts walking again. Space enters passive mode.");
+        }
+        return;
+    }
+
+    if(command == UserCommand::GAIT_ADVANCE){
+        if(_sequenceMotion == SequenceMotion::Standing){
+            _sequenceMotion = SequenceMotion::Moving;
+            RCLCPP_INFO(_ctrlComp->node->get_logger(),
+                "Walking target %.2f m/s.", stages.front().targetSpeed);
+        }else if(_sequenceMotion == SequenceMotion::Moving
+            && !_shiftPending && _gaitStage + 1 < stages.size()){
+            _shiftPending = true;
+            const auto &next = stages[_gaitStage + 1];
+            RCLCPP_INFO(_ctrlComp->node->get_logger(),
+                "Requested %s. Waiting for %.2f m/s and a supported foot phase.",
+                next.profile.stateName, next.entrySpeed);
+        }
+    }
+
+    if(_shiftPending){
+        const auto &next = stages[_gaitStage + 1];
+        if(_filteredForwardSpeed >= next.entrySpeed && applyGaitShift(_gaitStage + 1, false)){
+            _shiftPending = false;
+            RCLCPP_INFO(_ctrlComp->node->get_logger(),
+                "Shifted to %s at %.2f m/s. Target %.2f m/s.",
+                next.profile.stateName, _filteredForwardSpeed, next.targetSpeed);
+        }else{
+            RCLCPP_INFO_THROTTLE(_ctrlComp->node->get_logger(), *_ctrlComp->node->get_clock(), 1000,
+                "Waiting for %s: measured %.2f m/s, entry %.2f m/s, current target %.2f m/s.",
+                next.profile.stateName, _filteredForwardSpeed, next.entrySpeed,
+                stages[_gaitStage].targetSpeed);
+        }
+    }
+
+    _vCmdBody(0) = _sequenceMotion == SequenceMotion::Moving
+        ? stages[_gaitStage].targetSpeed : 0.0;
+}
+
+double State_Trotting::brakeGaitSequence(){
+    if(_gaitStage == 0){
+        return 0.0;
+    }
+
+    const auto &stages = *_ctrlComp->gaitSequence;
+    const std::size_t lower = _gaitStage - 1;
+    const auto &next = stages[lower];
+    // Hold near the slower gait's usual speed if the feet need more time.
+    // Keep the ramp continuous and never raise its forward speed during braking.
+    constexpr double entryMargin = 0.05;
+    const double entry = next.targetSpeed + entryMargin;
+    if(std::abs(_filteredForwardSpeed) <= entry && std::abs(_vCmdLongitudinal) <= entry
+        && _gait->swingHandoffComplete() && applyGaitShift(lower, true)){
+        RCLCPP_INFO(_ctrlComp->node->get_logger(),
+            "Downshifted to %s at %.2f m/s.", next.profile.stateName, _filteredForwardSpeed);
+    }else{
+        RCLCPP_INFO_THROTTLE(_ctrlComp->node->get_logger(), *_ctrlComp->node->get_clock(), 1000,
+            "Braking for %s: measured %.2f m/s, downshift at %.2f m/s or less with support.",
+            next.profile.stateName, _filteredForwardSpeed, entry);
+    }
+    return _gaitStage == 0 ? 0.0
+        : std::clamp(_vCmdLongitudinal, 0.0, stages[_gaitStage - 1].targetSpeed);
+}
+
+bool State_Trotting::applyGaitShift(std::size_t stage, bool braking){
+    if(_B2G_RotMat(2, 2) <= 0.94){
+        return false;
+    }
+    // Joint/IMU-based heights are compared with the lowest scheduled support.
+    // A foot finishing its swing has a tighter height limit on downshifts.
+    double lowest = std::numeric_limits<double>::infinity();
+    for(int leg = 0; leg < 4; ++leg){
+        if((*_contact)(leg)){
+            lowest = std::min(lowest, _posFeetGlobal(2, leg));
+        }
+    }
+    VecInt4 grounded = VecInt4::Zero();
+    for(int leg = 0; leg < 4; ++leg){
+        const bool supporting = (*_contact)(leg) != 0;
+        const double heightTolerance = supporting ? 0.05 : 0.025;
+        grounded(leg) = (supporting || braking)
+            && _posFeetGlobal(2, leg) <= lowest + heightTolerance;
+    }
+
+    const auto &profile = (*_ctrlComp->gaitSequence)[stage].profile;
+    const VecInt4 oldContact = *_contact;
+    if(!_ctrlComp->waveGen->tryTransition(profile, grounded, *_phase, *_contact, braking)){
+        return false;
+    }
+    _gaitStage = stage;
+    _stateNameString = profile.stateName;
+    _gaitHeight = profile.swingHeight;
+    _gait->retimeSwing((*_contact - oldContact).cwiseMax(0));
+    return true;
 }
 
 bool State_Trotting::checkStepOrNot(){
@@ -152,10 +304,16 @@ void State_Trotting::getUserCmd(){
 void State_Trotting::calcCmd(){
     /* Movement */
     Vec3 vCmdBody = _vCmdBody;
-    const GaitProfile &profile = _ctrlComp->gaitProfile;
+    const GaitProfile &profile = sequenceEnabled()
+        ? (*_ctrlComp->gaitSequence)[_gaitStage].profile
+        : _ctrlComp->gaitProfile;
     if(profile.longitudinalAccelerationLimit > 0.0){
         const double target = std::max(vCmdBody(0), -profile.backwardSpeedLimit);
-        const double maxChange = profile.longitudinalAccelerationLimit * _ctrlComp->dt;
+        // Cap commanded deceleration while stepping down through the gaits.
+        constexpr double sequenceDeceleration = 0.45;
+        const double limit = sequenceEnabled() && _sequenceMotion == SequenceMotion::Braking
+            ? sequenceDeceleration : profile.longitudinalAccelerationLimit;
+        const double maxChange = limit * _ctrlComp->dt;
         _vCmdLongitudinal += std::clamp(target - _vCmdLongitudinal, -maxChange, maxChange);
         vCmdBody(0) = _vCmdLongitudinal;
     }

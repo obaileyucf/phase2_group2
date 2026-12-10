@@ -14,7 +14,7 @@
 
 class IOROS : public IOInterface{
 public:
-    explicit IOROS(const rclcpp::Node::SharedPtr &node);
+    explicit IOROS(const rclcpp::Node::SharedPtr &node, bool gaitSequence = false);
     void sendRecv(const LowlevelCmd *cmd, LowlevelState *state) override;
     bool ready(const rclcpp::Time &now) const;
     void sendZeroCommand();

@@ -4,8 +4,11 @@
 **********************************************************************/
 
 #include <chrono>
+#include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include <rclcpp/create_timer.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -30,7 +33,7 @@ int main(int argc, char **argv)
 
     rcl_interfaces::msg::ParameterDescriptor gaitParameter;
     gaitParameter.description =
-        "Available gaits: walk, trot, canter, gallop, gallop_rotary.";
+        "Available gaits: walk, trot, canter, gallop, gallop_rotary, sequence (Gazebo).";
     gaitParameter.read_only = true;
 
     const auto gait = node->declare_parameter<std::string>(
@@ -50,9 +53,60 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    const bool sequenceMode = gait == "sequence";
+    std::optional<GaitSequence> sequence;
+    if (sequenceMode)
+    {
+        if (platform != "gazebo")
+        {
+            RCLCPP_ERROR(node->get_logger(), "The gait sequence is for Gazebo.");
+            rclcpp::shutdown();
+            return 2;
+        }
+
+        rcl_interfaces::msg::ParameterDescriptor speedParameter;
+        speedParameter.read_only = true;
+        const auto targets = node->declare_parameter<std::vector<double>>(
+            "sequence_targets", {0.24, 0.50, 0.62, 1.00}, speedParameter);
+        const auto entries = node->declare_parameter<std::vector<double>>(
+            "sequence_entries", {0.18, 0.40, 0.45}, speedParameter);
+        bool valid = targets.size() == 4 && entries.size() == 3;
+        for (std::size_t i = 0; valid && i < targets.size(); ++i)
+        {
+            valid = std::isfinite(targets[i]) && targets[i] > 0.03;
+            if (valid && i > 0)
+            {
+                valid = targets[i] > targets[i - 1] && std::isfinite(entries[i - 1])
+                    && entries[i - 1] > (i > 1 ? entries[i - 2] : 0.03)
+                    && entries[i - 1] < targets[i - 1];
+            }
+        }
+        if (!valid)
+        {
+            RCLCPP_ERROR(node->get_logger(),
+                "Use four increasing sequence_targets and three increasing sequence_entries "
+                "in m/s, each below the preceding gait's target.");
+            rclcpp::shutdown();
+            return 2;
+        }
+
+        auto trot = trotProfile();
+        trot.longitudinalAccelerationLimit = 0.30;
+        sequence = GaitSequence{{
+            {walkProfile(), targets[0], 0.0},
+            {trot, targets[1], entries[0]},
+            {canterProfile(), targets[2], entries[1]},
+            {gallopProfile(), targets[3], entries[2]},
+        }};
+    }
+
     GaitProfile profile{};
 
-    if (gait == "walk")
+    if (sequence)
+    {
+        profile = sequence->front().profile;
+    }
+    else if (gait == "walk")
     {
         profile = walkProfile();
     }
@@ -76,7 +130,7 @@ int main(int argc, char **argv)
     {
         RCLCPP_ERROR(
             node->get_logger(),
-            "Unknown gait '%s'. Choose walk, trot, canter, gallop, or gallop_rotary.",
+            "Unknown gait '%s'. Choose walk, trot, canter, gallop, gallop_rotary, or sequence.",
             gait.c_str()
         );
 
@@ -84,9 +138,10 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    auto *ioInter = new IOROS(node);
+    auto *ioInter = new IOROS(node, sequenceMode);
 
     CtrlComponents ctrlComp(ioInter, node, profile);
+    ctrlComp.gaitSequence = sequence;
 
     ctrlComp.ctrlPlatform = platform == "real" ? CtrlPlatform::REALROBOT : CtrlPlatform::GAZEBO;
 
@@ -106,11 +161,17 @@ int main(int argc, char **argv)
 
     ControlFrame ctrlFrame(&ctrlComp);
 
-    RCLCPP_INFO(
-        node->get_logger(),
-        "Gait: %s | 2: stand | 4: start gait | W/S: forward/back | Space: stop | 1: passive",
-        profile.stateName
-    );
+    if (sequenceMode)
+    {
+        RCLCPP_INFO(node->get_logger(),
+            "Sequence: 2 stand, 4 arm, W walks or upshifts. Space brakes, then Space at standing enters passive.");
+    }
+    else
+    {
+        RCLCPP_INFO(node->get_logger(),
+            "Gait: %s | 2: stand | 4: start gait | W/S: forward/back | Space: stop | 1: passive",
+            profile.stateName);
+    }
 
     const auto timer = rclcpp::create_timer(
         node,

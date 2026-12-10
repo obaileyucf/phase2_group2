@@ -21,6 +21,8 @@ public:
     Vec3 getFootPos(int i);
     Vec3 getFootVel(int i);
     void restart();
+    void retimeSwing(const VecInt4 &newSupport = VecInt4::Zero());
+    bool swingHandoffComplete() const;
 private:
     float cycloidXYPosition(float startXY, float endXY, float phase);
     float cycloidXYVelocity(float startXY, float endXY, float phase);
@@ -39,6 +41,11 @@ private:
     VecInt4 *_contact;
     Vec34 _startP, _endP, _idealP, _pastP;
     bool _firstRun;
+    bool _retimeSwing = false;
+    VecInt4 _newSupport = VecInt4::Zero();
+    Vec34 _pastV, _positionCorrection, _velocityCorrection;
+    Vec4 _correctionStart = Vec4::Constant(-1.0);
+    void correctSwing(int leg, Vec34 &feetPos, Vec34 &feetVel);
 
 #ifdef COMPILE_DEBUG
     PyPlot _testGaitPlot;

@@ -13,6 +13,7 @@
 #include "Gait/WaveGenerator.h"
 #include "control/Estimator.h"
 #include "control/BalanceCtrl.h"
+#include <optional>
 #include <string>
 #include <iostream>
 #include <rclcpp/rclcpp.hpp>
@@ -62,6 +63,7 @@ public:
     double dt;
     rclcpp::Node::SharedPtr node;
     const GaitProfile gaitProfile;
+    std::optional<GaitSequence> gaitSequence;
     CtrlPlatform ctrlPlatform;
 
     void sendRecv(){

@@ -16,6 +16,7 @@ private:
     LowlevelState *_lowState;
     Estimator *_est;
     QuadrupedRobot *_robModel;
+    WaveGenerator *_waveGen;
 
     Vec3 _nextStep, _footPos;
     Vec3 _bodyVelGlobal;        // linear velocity
@@ -25,9 +26,6 @@ private:
     Vec4 _feetRadius, _feetInitAngle;
     float _yaw, _dYaw, _nextYaw;
 
-    float _Tstance, _Tswing;
-    // float _kx, _ky, _kyaw;
-    float gain;
 };
 
 #endif  // FEETENDCAL_H

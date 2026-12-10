@@ -5,15 +5,7 @@
 
 FeetEndCal::FeetEndCal(CtrlComponents *ctrlComp)
            : _est(ctrlComp->estimator), _lowState(ctrlComp->lowState),
-             _robModel(ctrlComp->robotModel){
-    _Tstance  = ctrlComp->waveGen->getTstance();
-    _Tswing   = ctrlComp->waveGen->getTswing();
-    const double gain = 0.01 * _Tstance / 2.0;
-
-    // gain = 0.005;
-    // gain = 0.005;
-    // gain = 0.005;
-
+             _robModel(ctrlComp->robotModel), _waveGen(ctrlComp->waveGen){
     Vec34 feetPosBody = _robModel->getFeetPosIdeal();
     for(int i(0); i<4; ++i){
         _feetRadius(i)    = sqrt( pow(feetPosBody(0, i), 2) + pow(feetPosBody(1, i), 2) );
@@ -26,16 +18,20 @@ FeetEndCal::~FeetEndCal(){
 }
 
 Vec3 FeetEndCal::calFootPos(int legID, Vec2 vxyGoalGlobal, float dYawGoal, float phase){
+    const double stanceTime = _waveGen->getTstance();
+    const double swingTime = _waveGen->getTswing();
+    const double gain = 0.01 * stanceTime / 2.0;
+
     _bodyVelGlobal = _est->getVelocity();
     _bodyWGlobal = _lowState->getGyroGlobal();
 
-    _nextStep(0) = _bodyVelGlobal(0)*(1-phase)*_Tswing + _bodyVelGlobal(0)*_Tstance/2 + gain*(_bodyVelGlobal(0) - vxyGoalGlobal(0));
-    _nextStep(1) = _bodyVelGlobal(1)*(1-phase)*_Tswing + _bodyVelGlobal(1)*_Tstance/2 + gain*(_bodyVelGlobal(1) - vxyGoalGlobal(1));
+    _nextStep(0) = _bodyVelGlobal(0)*(1-phase)*swingTime + _bodyVelGlobal(0)*stanceTime/2 + gain*(_bodyVelGlobal(0) - vxyGoalGlobal(0));
+    _nextStep(1) = _bodyVelGlobal(1)*(1-phase)*swingTime + _bodyVelGlobal(1)*stanceTime/2 + gain*(_bodyVelGlobal(1) - vxyGoalGlobal(1));
     _nextStep(2) = 0;
 
     _yaw = _lowState->getYaw();
     _dYaw = _lowState->getDYaw();
-    _nextYaw = _dYaw*(1-phase)*_Tswing + _dYaw*_Tstance/2 + gain*(dYawGoal - _dYaw);
+    _nextYaw = _dYaw*(1-phase)*swingTime + _dYaw*stanceTime/2 + gain*(dYawGoal - _dYaw);
 
     _nextStep(0) += _feetRadius(legID) * cos(_yaw + _feetInitAngle(legID) + _nextYaw);
     _nextStep(1) += _feetRadius(legID) * sin(_yaw + _feetInitAngle(legID) + _nextYaw);

@@ -6,7 +6,18 @@
 #include <poll.h>
 #include <unistd.h>
 
-KeyBoard::KeyBoard(){
+namespace {
+bool isKeyRepeat(std::chrono::steady_clock::time_point &previous){
+    // Terminal input has repeated characters instead of key-up events.
+    const auto now = std::chrono::steady_clock::now();
+    const bool repeated = previous != std::chrono::steady_clock::time_point{}
+        && now - previous < std::chrono::milliseconds(750);
+    previous = now;
+    return repeated;
+}
+}
+
+KeyBoard::KeyBoard(bool gaitSequence) : _gaitSequence(gaitSequence){
     userCmd = UserCommand::NONE;
     userValue.setZero();
     if(tcgetattr(STDIN_FILENO, &_oldSettings) != 0){
@@ -35,7 +46,7 @@ UserCommand KeyBoard::checkCmd(){
         return UserCommand::START;
 #ifdef COMPILE_WITH_MOVE_BASE
     case '5':
-        return UserCommand::L2_Y;
+        return _gaitSequence ? UserCommand::NONE : UserCommand::L2_Y;
 #endif  // COMPILE_WITH_MOVE_BASE
     case '0':
         return UserCommand::L1_X;
@@ -84,9 +95,22 @@ void KeyBoard::changeValue(){
 }
 
 void KeyBoard::update(){
+    // Sequence commands are edge events. The other keys retain their existing behavior.
+    if(userCmd == UserCommand::GAIT_ADVANCE || userCmd == UserCommand::GAIT_STOP){
+        userCmd = UserCommand::NONE;
+    }
     pollfd input{STDIN_FILENO, POLLIN, 0};
     if(!_terminalReady || poll(&input, 1, 0) <= 0 || !(input.revents & POLLIN)
             || read(STDIN_FILENO, &_c, 1) != 1){
+        return;
+    }
+    if(_gaitSequence && (_c == 'w' || _c == 'W')){
+        userCmd = isKeyRepeat(_lastForwardKey) ? UserCommand::NONE : UserCommand::GAIT_ADVANCE;
+        return;
+    }
+    if(_gaitSequence && _c == ' '){
+        userValue.setZero();
+        userCmd = isKeyRepeat(_lastSpaceKey) ? UserCommand::NONE : UserCommand::GAIT_STOP;
         return;
     }
     userCmd = checkCmd();

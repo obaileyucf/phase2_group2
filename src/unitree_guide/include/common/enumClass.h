@@ -29,7 +29,9 @@ enum class UserCommand{
 #endif  // COMPILE_WITH_MOVE_BASE
     L1_X,       // balanceTest
     L1_A,       // swingTest
-    L1_Y        // stepTest
+    L1_Y,       // stepTest
+    GAIT_ADVANCE,
+    GAIT_STOP
 };
 
 enum class FrameType{

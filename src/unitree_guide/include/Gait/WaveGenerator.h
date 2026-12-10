@@ -4,7 +4,7 @@
 #ifndef WAVEGENERATOR_H
 #define WAVEGENERATOR_H
 
-#include "common/mathTypes.h"
+#include "Gait/GaitProfile.h"
 #include <optional>
 #include "common/enumClass.h"
 #include <unistd.h>
@@ -19,6 +19,9 @@ public:
     WaveGenerator(double period, double stancePhaseRatio, Vec4 bias);
     ~WaveGenerator();
     void calcContactPhase(Vec4 &phaseResult, VecInt4 &contactResult, WaveStatus status, double simTime);
+    void resetProfile(const GaitProfile &profile);
+    bool tryTransition(const GaitProfile &next, const VecInt4 &grounded,
+                       Vec4 &phase, VecInt4 &contact, bool allowTouchdown = false);
     float getTstance();
     float getTswing();
     float getT();
