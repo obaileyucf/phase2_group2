@@ -12,10 +12,9 @@ from launch.actions import (
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
-from launch_ros.substitutions import FindPackageShare
 
 
 def go1_description(model_directory, controllers):
@@ -33,7 +32,7 @@ def go1_description(model_directory, controllers):
             mesh_file = model_directory / filename.removeprefix("package://go1_description/")
             if not mesh_file.is_file():
                 raise FileNotFoundError(mesh_file)
-            mesh.set("filename", mesh_file.as_uri())
+            mesh.set("filename", str(mesh_file))
 
     hardware = ET.SubElement(robot, "ros2_control", name="Go1System", type="system")
     ET.SubElement(ET.SubElement(hardware, "hardware"), "plugin").text = (
@@ -115,9 +114,7 @@ def launch_go1(context):
         }.items(),
     )
     robot_state = Node(
-        package="robot_state_publisher", 
-        executable="robot_state_publisher",
-        name='robot_state_publisher',
+        package="robot_state_publisher", executable="robot_state_publisher",
         parameters=[{
             "use_sim_time": True,
             "robot_description": description,
@@ -143,14 +140,6 @@ def launch_go1(context):
         ],
     )
 
-    rviz_node = Node(
-        package="rviz2",
-        executable="rviz2",
-        name="rviz2",
-        output="screen",
-    arguments=["-d", PathJoinSubstitution([pkg_share, 'launch', 'check_joint.rviz'])],
-    )
-
     def start_controllers(event, _context):
         if event.returncode != 0:
             return [EmitEvent(event=Shutdown(reason="Go1 spawn failed"))]
@@ -160,7 +149,6 @@ def launch_go1(context):
         gazebo, robot_state, bridge,
         RegisterEventHandler(OnProcessExit(target_action=spawn, on_exit=start_controllers)),
         spawn,
-        rviz_node,  
     ]
 
 

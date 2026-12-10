@@ -26,8 +26,7 @@ private:
     float _yaw, _dYaw, _nextYaw;
 
     float _Tstance, _Tswing;
-    // float _kx, _ky, _kyaw;
-    float gain;
+    float _kx, _ky, _kyaw;
 };
 
 #endif  // FEETENDCAL_H

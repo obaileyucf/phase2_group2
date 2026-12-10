@@ -19,7 +19,7 @@
         </joint>
     </xacro:macro>
 
-    <xacro:macro name="go1_ros2_control" params="hardware:=false robot_ip:='192.168.123.10' allow_actuation:=false">
+    <xacro:macro name="go1_ros2_control" params="hardware:=false robot_ip:='192.168.123.10' allow_actuation:=false test_torque_limit:=0.5">
       <xacro:if value="${hardware}">
         <ros2_control name="Go1Hardware" type="system">
             <hardware>
@@ -27,7 +27,9 @@
                 <param name="robot_ip">${robot_ip}</param>
                 <param name="local_port">8090</param>
                 <param name="target_port">8007</param>
+                <param name="test_torque_limit">${test_torque_limit}</param>
                 <param name="allow_actuation">${allow_actuation}</param>
+                <param name="allow_udp_initialization">false</param>
             </hardware>
             <xacro:go1_joint joint="FR_hip_joint"   init="0.0"/>
             <xacro:go1_joint joint="FR_thigh_joint" init="0.0"/>

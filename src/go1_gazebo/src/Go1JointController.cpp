@@ -1,12 +1,18 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <string>
+#include <vector>
 
 #include <controller_interface/controller_interface.hpp>
+#include <rclcpp/rclcpp.hpp>
 #include <controller_interface/helpers.hpp>
 #include <pluginlib/class_list_macros.hpp>
+#include <rcl_interfaces/msg/set_parameters_result.hpp>
 #include <realtime_tools/realtime_buffer.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 
@@ -18,6 +24,12 @@ class Go1JointController : public controller_interface::ControllerInterface{
     static constexpr std::size_t jointCount = 12;
     static constexpr std::size_t fieldsPerJoint = 5;
 
+    static constexpr std::array<const char *, jointCount> motorOrder{
+        "FR_hip_joint", "FR_thigh_joint", "FR_calf_joint",
+        "FL_hip_joint", "FL_thigh_joint", "FL_calf_joint",
+        "RR_hip_joint", "RR_thigh_joint", "RR_calf_joint",
+        "RL_hip_joint", "RL_thigh_joint", "RL_calf_joint"};
+
     struct Command{
         std::array<double, jointCount * fieldsPerJoint> targets{};
         int64_t received = 0;
@@ -26,6 +38,13 @@ class Go1JointController : public controller_interface::ControllerInterface{
 public:
     CallbackReturn on_init() override{
         auto_declare<std::vector<std::string>>("joints", {});
+        auto_declare<bool>("invalid_command_is_nan", false);
+        // Scale the commanded Kp/Kd before the servo law. 1.0 keeps Gazebo behavior.
+        auto_declare<double>("kp_scale", 1.0);
+        auto_declare<double>("kd_scale", 1.0);
+        // Operating torque limit in Nm. 0 means "joint limits only" (Gazebo default).
+        // kp_scale, kd_scale and torque_limit can be changed live with `ros2 param set`.
+        auto_declare<double>("torque_limit", 0.0);
         return CallbackReturn::SUCCESS;
     }
 
@@ -51,9 +70,61 @@ public:
     CallbackReturn on_configure(const rclcpp_lifecycle::State &) override{
         const auto node = get_node();
         _joints = node->get_parameter("joints").as_string_array();
+        _invalidCommandIsNan = node->get_parameter("invalid_command_is_nan").as_bool();
+        const double kpScale = node->get_parameter("kp_scale").as_double();
+        const double kdScale = node->get_parameter("kd_scale").as_double();
+        const double torqueLimit = node->get_parameter("torque_limit").as_double();
+        if(!validScale(kpScale) || !validScale(kdScale) || !validTorqueLimit(torqueLimit)){
+            RCLCPP_ERROR(node->get_logger(),
+                "kp_scale and kd_scale must be finite in [0, 1]; torque_limit finite in [0, 35.55].");
+            return CallbackReturn::ERROR;
+        }
+        _kpScale.store(kpScale);
+        _kdScale.store(kdScale);
+        _torqueLimit.store(torqueLimit);
+        RCLCPP_WARN(node->get_logger(),
+            "Servo settings: kp_scale=%.3f kd_scale=%.3f torque_limit=%.3f Nm (0 = joint limits)",
+            kpScale, kdScale, torqueLimit);
+        _paramCallback = node->add_on_set_parameters_callback(
+            [this](const std::vector<rclcpp::Parameter> &params){
+                rcl_interfaces::msg::SetParametersResult result;
+                result.successful = true;
+                for(const auto &param : params){
+                    const auto &name = param.get_name();
+                    if(name != "kp_scale" && name != "kd_scale" && name != "torque_limit"){
+                        continue;
+                    }
+                    if(param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE){
+                        result.successful = false;
+                        result.reason = name + " must be a double (write 1.0, not 1).";
+                        return result;
+                    }
+                    const double value = param.as_double();
+                    const bool ok = name == "torque_limit" ? validTorqueLimit(value) : validScale(value);
+                    if(!ok){
+                        result.successful = false;
+                        result.reason = name + " is out of range.";
+                        return result;
+                    }
+                }
+                for(const auto &param : params){
+                    const auto &name = param.get_name();
+                    if(name == "kp_scale") _kpScale.store(param.as_double());
+                    else if(name == "kd_scale") _kdScale.store(param.as_double());
+                    else if(name == "torque_limit") _torqueLimit.store(param.as_double());
+                }
+                return result;
+            });
         if(_joints.size() != jointCount){
             RCLCPP_ERROR(node->get_logger(), "The Go1 servo requires 12 joints in Unitree motor order.");
             return CallbackReturn::ERROR;
+        }
+        for(std::size_t i = 0; i < jointCount; ++i){
+            if(_joints[i] != motorOrder[i]){
+                RCLCPP_ERROR(node->get_logger(), "Joint %zu must be %s, got %s.",
+                             i, motorOrder[i], _joints[i].c_str());
+                return CallbackReturn::ERROR;
+            }
         }
         _subscription = node->create_subscription<ArrayMessage>(
             "~/commands", 1, [this](const ArrayMessage &msg){
@@ -86,10 +157,11 @@ public:
     }
 
     CallbackReturn on_deactivate(const rclcpp_lifecycle::State &) override{
+        bool released = true;
         for(auto &joint : _effort){
-            (void)joint.get().set_value(0.0);
+            if(!joint.get().set_value(inactiveEffort())) released = false;
         }
-        return CallbackReturn::SUCCESS;
+        return released ? CallbackReturn::SUCCESS : CallbackReturn::ERROR;
     }
 
     controller_interface::return_type update(
@@ -100,17 +172,23 @@ public:
             && std::abs(time.nanoseconds() - command.received) < timeout;
         // Go1 URDF effort limits in hip, thigh, calf order.
         constexpr std::array<double, 3> limits{23.7, 23.7, 35.55};
+        const double kpScale = _kpScale.load(std::memory_order_relaxed);
+        const double kdScale = _kdScale.load(std::memory_order_relaxed);
+        const double userLimit = _torqueLimit.load(std::memory_order_relaxed);
 
         for(std::size_t i = 0; i < jointCount; ++i){
             const auto q = _position[i].get().get_optional();
             const auto dq = _velocity[i].get().get_optional();
-            double effort = 0.0;
+            double effort = inactiveEffort();
             if(current && q && dq && std::isfinite(*q) && std::isfinite(*dq)){
                 // Unitree's servo law evaluated on the current Gazebo physics step.
                 const double *target = command.targets.data() + i * fieldsPerJoint;
-                const double torque = target[4] + target[2] * (target[0] - *q)
-                    + target[3] * (target[1] - *dq);
-                const double limit = limits[i % limits.size()];
+                const double torque = target[4] + kpScale * target[2] * (target[0] - *q)
+                    + kdScale * target[3] * (target[1] - *dq);
+                double limit = limits[i % limits.size()];
+                if(userLimit > 0.0){
+                    limit = std::min(limit, userLimit);
+                }
                 if(std::isfinite(torque)){
                     effort = std::clamp(torque, -limit, limit);
                 }
@@ -121,6 +199,22 @@ public:
     }
 
 private:
+    double inactiveEffort() const{
+        return _invalidCommandIsNan ? std::numeric_limits<double>::quiet_NaN() : 0.0;
+    }
+
+    bool _invalidCommandIsNan{false};
+    static bool validScale(double value){
+        return std::isfinite(value) && value >= 0.0 && value <= 1.0;
+    }
+    static bool validTorqueLimit(double value){
+        return std::isfinite(value) && value >= 0.0 && value <= 35.55;
+    }
+
+    std::atomic<double> _kpScale{1.0};
+    std::atomic<double> _kdScale{1.0};
+    std::atomic<double> _torqueLimit{0.0};
+    rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr _paramCallback;
     std::vector<std::string> _joints;
     std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>> _effort;
     std::vector<std::reference_wrapper<hardware_interface::LoanedStateInterface>> _position, _velocity;
