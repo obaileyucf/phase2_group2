@@ -1,14 +1,17 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cerrno>
 #include <exception>
 #include <limits>
 #include <memory>
 #include <string>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "hardware_interface/system_interface.hpp"
@@ -26,6 +29,8 @@ class Go1SdkSystem final
     : public hardware_interface::SystemInterface
 {
 public:
+
+    ~Go1SdkSystem() override { stop_receiver(); }
 
     static constexpr std::size_t kJoints = 12;
 
@@ -92,19 +97,10 @@ public:
                 return hardware_interface::CallbackReturn::ERROR;
             }
 
-            if (
-                joint.command_interfaces.size() != 1 ||
-                joint.command_interfaces[0].name !=
-                    hardware_interface::HW_IF_EFFORT
-            )
-            {
-                RCLCPP_ERROR(
-                    logger_,
-                    "Joint %s requires one effort command interface.",
-                    joint.name.c_str()
-                );
-
-                return hardware_interface::CallbackReturn::ERROR;
+            for (const auto *required : {"effort","position","velocity","kp","kd"}) {
+                if (std::none_of(joint.command_interfaces.begin(),joint.command_interfaces.end(),
+                    [required](const auto &v){return v.name==required;}))
+                    return hardware_interface::CallbackReturn::ERROR;
             }
 
             for (const auto *required : {
@@ -324,8 +320,22 @@ public:
         invalidate_feedback();
 
         command_effort_.fill(std::numeric_limits<double>::quiet_NaN());
+        for(auto &v : native_cmd_) v.fill(std::numeric_limits<double>::quiet_NaN());
+        gain_time_=0.0;
 
+        previous_tau_.fill(0.0);
         active_ = true;
+        reconnect_attempts_ = 0;
+        last_reconnect_attempt_ = std::chrono::steady_clock::now();
+        start_receiver();
+        if (allow_actuation_ && !send_zero_torque())
+        {
+            active_ = false;
+            stop_receiver();
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        if (allow_actuation_)
+            RCLCPP_INFO(logger_, "Zero-torque startup packet transmitted.");
         // Probe is one-shot per plugin instance, including across reactivation.
 
         RCLCPP_INFO(
@@ -350,10 +360,15 @@ public:
     hardware_interface::CallbackReturn on_deactivate(
         const rclcpp_lifecycle::State &) override
     {
+        if (active_ && allow_actuation_ && !send_zero_torque())
+            RCLCPP_ERROR(logger_, "Shutdown zero-torque transmission failed.");
         active_ = false;
+        stop_receiver();
         if (probe_started_) probe_finished_ = true;
 
         command_effort_.fill(std::numeric_limits<double>::quiet_NaN());
+        for(auto &v : native_cmd_) v.fill(std::numeric_limits<double>::quiet_NaN());
+        gain_time_=0.0;
 
         invalidate_feedback();
 
@@ -421,6 +436,8 @@ public:
                 hardware_interface::HW_IF_EFFORT,
                 &command_effort_[i]
             );
+            const std::array<const char*,4> names{"position","velocity","kp","kd"};
+            for(size_t k=0;k<4;++k) interfaces.emplace_back(info_.joints[i].name,names[k],&native_cmd_[k][i]);
         }
 
         return interfaces;
@@ -444,34 +461,28 @@ public:
             return hardware_interface::return_type::ERROR;
         }
 
-        // Reception is independent of allow_actuation_.
-
-        const auto previous_recv_count =
-            udp_->udpState.RecvCount;
-
-        const int received = udp_->Recv();
-
-        const bool fresh_feedback =
-            received >= 0 &&
-            udp_->accessible &&
-            udp_->udpState.RecvCount > previous_recv_count;
-
-        const auto &stats = udp_->udpState;
-        const auto ull = [](auto v)
-        {
-            return static_cast<unsigned long long>(v);
-        };
+        // Keep SDK socket polling out of ros2_control's update callback. The Go1
+        // SDK examples run UDP receive independently from control/send loops.
+        const auto generation = rx_generation_.load(std::memory_order_acquire);
+        const bool fresh_feedback = generation > consumed_rx_generation_ &&
+            rx_accessible_.load(std::memory_order_acquire);
+        const int received = rx_last_result_.load(std::memory_order_relaxed);
         RCLCPP_INFO_THROTTLE(
             logger_, *imu_node_->get_clock(), 2000,
             "UDP diagnostics | Recv return: %d | Total: %llu | "
             "Sent: %llu | Received: %llu | Send errors: %llu | "
             "Flag errors: %llu | CRC errors: %llu | Lost packets: %llu | "
-            "Accessible: %s",
-            received, ull(stats.TotalCount), ull(stats.SendCount),
-            ull(stats.RecvCount), ull(stats.SendError),
-            ull(stats.FlagError), ull(stats.RecvCRCError),
-            ull(stats.RecvLoseError),
-            udp_->accessible ? "true" : "false"
+            "Accessible: %s | Recv errno: %d",
+            received,
+            static_cast<unsigned long long>(rx_total_count_.load()),
+            static_cast<unsigned long long>(udp_->udpState.SendCount),
+            static_cast<unsigned long long>(rx_recv_count_.load()),
+            static_cast<unsigned long long>(udp_->udpState.SendError),
+            static_cast<unsigned long long>(rx_flag_errors_.load()),
+            static_cast<unsigned long long>(rx_crc_errors_.load()),
+            static_cast<unsigned long long>(rx_lost_packets_.load()),
+            rx_accessible_.load() ? "true" : "false",
+            rx_last_errno_.load(std::memory_order_relaxed)
         );
 
         if (!fresh_feedback)
@@ -491,6 +502,43 @@ public:
                 );
             }
 
+            // A stale SDK socket may stop delivering after a transient socket or
+            // endpoint error. Recreate it a few times, but never clear the motor
+            // transmission fault latch or resume controller commands automatically.
+            const auto now = std::chrono::steady_clock::now();
+            if (ever_state_received_ && !state_received_ && reconnect_attempts_ < 3 &&
+                now - last_reconnect_attempt_ >= std::chrono::seconds(2))
+            {
+                last_reconnect_attempt_ = now;
+                ++reconnect_attempts_;
+                stop_receiver();
+                try
+                {
+                    udp_.reset();
+                    udp_ = std::make_unique<UNITREE_LEGGED_SDK::UDP>(
+                        UNITREE_LEGGED_SDK::LOWLEVEL,
+                        local_port_, robot_ip_.c_str(), target_port_);
+                    udp_->InitCmdData(command_);
+                    rx_accessible_.store(false, std::memory_order_release);
+                    rx_last_result_.store(-2, std::memory_order_relaxed);
+                    rx_generation_.store(0, std::memory_order_release);
+                    rx_total_count_.store(0, std::memory_order_relaxed);
+                    rx_recv_count_.store(0, std::memory_order_relaxed);
+                    rx_flag_errors_.store(0, std::memory_order_relaxed);
+                    rx_crc_errors_.store(0, std::memory_order_relaxed);
+                    rx_lost_packets_.store(0, std::memory_order_relaxed);
+                    consumed_rx_generation_ = 0;
+                    start_receiver();
+                    RCLCPP_WARN(logger_,
+                        "Reopened Go1 UDP feedback socket (attempt %u/3); motor fault latch remains set.",
+                        reconnect_attempts_);
+                }
+                catch (const std::exception &e)
+                {
+                    RCLCPP_ERROR(logger_, "Go1 UDP socket reopen failed: %s", e.what());
+                }
+            }
+
             RCLCPP_WARN_THROTTLE(
                 logger_,
                 *imu_node_->get_clock(),
@@ -504,6 +552,7 @@ public:
         UNITREE_LEGGED_SDK::LowState received_state{};
 
         udp_->GetRecv(received_state);
+        consumed_rx_generation_ = generation;
 
         // Check joint feedback for invalid floating-point values.
 
@@ -536,6 +585,7 @@ public:
         state_ = received_state;
 
         state_received_ = true;
+        ever_state_received_ = true;
 
         last_state_time_ =
             std::chrono::steady_clock::now();
@@ -578,7 +628,7 @@ public:
 
     hardware_interface::return_type write(
         const rclcpp::Time &,
-        const rclcpp::Duration &) override
+        const rclcpp::Duration &period) override
     {
         using Return = hardware_interface::return_type;
         if (active_ && imu_node_)
@@ -618,15 +668,16 @@ public:
             const bool fresh = state_received_ &&
                 std::chrono::steady_clock::now() - last_state_time_ <
                     std::chrono::milliseconds(100);
-            const bool finite = std::all_of(
+            bool finite = std::all_of(
                 command_effort_.begin(), command_effort_.end(),
                 [](double value) { return std::isfinite(value); });
+            for(const auto &v:native_cmd_) for(double x:v) finite=finite && std::isfinite(x);
             if (transmission_fault_)
             {
                 RCLCPP_ERROR_THROTTLE(logger_, *imu_node_->get_clock(), 2000,
-                    "Fault latched: holding MCU damping, controller output ignored. "
+                    "Fault latched: requesting zero torque, controller output ignored. "
                     "Stop the launch to release.");
-                return hold_damping() ? Return::OK : Return::ERROR;
+                return send_zero_torque() ? Return::OK : Return::ERROR;
             }
             if (!fresh || !finite)
             {
@@ -642,23 +693,43 @@ public:
                         static_cast<unsigned long long>(udp_->udpState.SendCount),
                         static_cast<unsigned long long>(udp_->udpState.RecvCount));
                     log_motor_snapshot("Last feedback and transmitted targets at fault");
-                    return hold_damping() ? Return::OK : Return::ERROR;
+                    return send_zero_torque() ? Return::OK : Return::ERROR;
                 }
                 return Return::OK;
             }
             if (!udp_) return Return::ERROR;
-            constexpr std::array<double, 3> limits{23.7, 23.7, 35.55};
-            for (std::size_t i = 0; i < kJoints; ++i)
-            {
-                auto &motor = command_.motorCmd[i];
-                motor.mode = 0x0A;
-                motor.q = UNITREE_LEGGED_SDK::PosStopF;
-                motor.dq = UNITREE_LEGGED_SDK::VelStopF;
-                motor.Kp = 0.0;
-                motor.Kd = 0.0;
-                const double limit = std::min(test_torque_limit_, limits[i % 3]);
-                motor.tau = std::clamp(command_effort_[i], -limit, limit);
+            // Native motor PD commissioning. The cap bounds the estimated PD demand,
+            // not the firmware's actual instantaneous torque.
+            constexpr std::array<double,3> lo{-0.863,-0.686,-2.818}, hi{0.863,4.501,-0.888};
+            bool moving=false;
+            for(size_t i=0;i<kJoints;++i) {
+                const double q=position_[i], dq=velocity_[i];
+                const double kp=native_cmd_[2][i], kd=native_cmd_[3][i];
+                moving=moving || kp>0.0;
+                if(!std::isfinite(q)||!std::isfinite(dq)||std::abs(dq)>2.0||
+                   q<lo[i%3]-0.03||q>hi[i%3]+0.03||kp<0||kd<0||
+                   (kp>0 && (native_cmd_[0][i]<lo[i%3]||native_cmd_[0][i]>hi[i%3]))) {
+                    transmission_fault_=true;
+                    RCLCPP_ERROR(logger_,"NATIVE PD ABORT: joint %zu outside commissioning bounds",i);
+                    return send_zero_torque()?Return::OK:Return::ERROR;
+                }
             }
+            gain_time_=moving?std::min(2.0,gain_time_+std::clamp(period.seconds(),0.0,0.002)):0.0;
+            for(size_t i=0;i<kJoints;++i) {
+                auto &m=command_.motorCmd[i];
+                const double q=position_[i], dq=velocity_[i];
+                const double kp=std::clamp(native_cmd_[2][i],0.0,45.0)*gain_time_/2.0;
+                const double kd=std::clamp(native_cmd_[3][i],0.0,3.0);
+                const double target=std::clamp(native_cmd_[0][i],lo[i%3],hi[i%3]);
+                const double error=std::clamp(target-q,-0.20,0.20);
+                const double demand=kp*std::abs(error)+kd*std::abs(dq);
+                const double scale=demand>test_torque_limit_?test_torque_limit_/demand:1.0;
+                m.mode=0x0A; m.q=kp>0?std::clamp(q+error,lo[i%3],hi[i%3]):UNITREE_LEGGED_SDK::PosStopF;
+                m.dq=0; m.Kp=kp*scale; m.Kd=kd*scale; m.tau=0;
+            }
+            RCLCPP_INFO_THROTTLE(logger_,*imu_node_->get_clock(),1000,
+                "NATIVE PD: FR calf q=%.3f target=%.3f sent_q=%.3f kp=%.2f kd=%.2f tauEst=%.2f",
+                position_[2],native_cmd_[0][2],command_.motorCmd[2].q,command_.motorCmd[2].Kp,command_.motorCmd[2].Kd,effort_[2]);
             if (!transmission_started_) log_motor_snapshot("First motor transmission");
             if (udp_->SetSend(command_) < 0 || udp_->Send() < 0)
             {
@@ -705,25 +776,67 @@ public:
 
 private:
 
-    // Fault state: keep the MCU in damping (Kp = 0, Kd > 0, tau = 0) instead of going
-    // silent. Same idea as unitree_guide's real-robot passive state (Kd = 3).
-    bool hold_damping()
+    void start_receiver()
     {
+        if (receiver_thread_.joinable() || !udp_)
+            return;
+        receiver_stop_.store(false, std::memory_order_release);
+        receiver_thread_ = std::thread([this]() {
+            while (!receiver_stop_.load(std::memory_order_acquire))
+            {
+                const auto before = udp_->udpState.RecvCount;
+                errno = 0;
+                const int result = udp_->Recv();
+                const int receive_errno = errno;
+                const auto after = udp_->udpState.RecvCount;
+
+                rx_last_result_.store(result, std::memory_order_relaxed);
+                if (result < 0 && receive_errno != 0)
+                    rx_last_errno_.store(receive_errno, std::memory_order_relaxed);
+                else if (result >= 0)
+                    rx_last_errno_.store(0, std::memory_order_relaxed);
+
+                rx_total_count_.store(udp_->udpState.TotalCount, std::memory_order_relaxed);
+                rx_recv_count_.store(after, std::memory_order_relaxed);
+                rx_flag_errors_.store(udp_->udpState.FlagError, std::memory_order_relaxed);
+                rx_crc_errors_.store(udp_->udpState.RecvCRCError, std::memory_order_relaxed);
+                rx_lost_packets_.store(udp_->udpState.RecvLoseError, std::memory_order_relaxed);
+                rx_accessible_.store(udp_->accessible, std::memory_order_release);
+                if (result >= 0 && after > before)
+                    rx_generation_.fetch_add(1, std::memory_order_release);
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+    }
+
+    void stop_receiver()
+    {
+        receiver_stop_.store(true, std::memory_order_release);
+        if (receiver_thread_.joinable())
+            receiver_thread_.join();
+    }
+
+    // Suspended commissioning only: request zero torque, not active damping.
+    bool send_zero_torque()
+    {
+        previous_tau_.fill(0.0);
         if (!udp_) return false;
         for (std::size_t i = 0; i < kJoints; ++i)
         {
             auto &motor = command_.motorCmd[i];
             motor.mode = 0x0A;
             motor.q = UNITREE_LEGGED_SDK::PosStopF;
-            motor.dq = 0.0f;
+            motor.dq = UNITREE_LEGGED_SDK::VelStopF;
             motor.Kp = 0.0f;
-            motor.Kd = kFaultDampingKd;
+            motor.Kd = 0.0f;
             motor.tau = 0.0f;
         }
         return udp_->SetSend(command_) >= 0 && udp_->Send() >= 0;
     }
 
-    static constexpr float kFaultDampingKd = 3.0f;
+    static constexpr double kTorqueSlewRate = 0.5;
+    std::array<double, kJoints> previous_tau_{};
 
     void log_motor_snapshot(const char *reason)
     {
@@ -844,6 +957,22 @@ private:
     bool active_{false};
 
     bool state_received_{false};
+    bool ever_state_received_{false};
+
+    std::thread receiver_thread_;
+    std::atomic<bool> receiver_stop_{false};
+    std::atomic<bool> rx_accessible_{false};
+    std::atomic<int> rx_last_result_{-2};
+    std::atomic<int> rx_last_errno_{0};
+    std::atomic<std::uint64_t> rx_generation_{0};
+    std::atomic<std::uint64_t> rx_total_count_{0};
+    std::atomic<std::uint64_t> rx_recv_count_{0};
+    std::atomic<std::uint64_t> rx_flag_errors_{0};
+    std::atomic<std::uint64_t> rx_crc_errors_{0};
+    std::atomic<std::uint64_t> rx_lost_packets_{0};
+    std::uint64_t consumed_rx_generation_{0};
+    unsigned reconnect_attempts_{0};
+    std::chrono::steady_clock::time_point last_reconnect_attempt_{};
 
     bool probe_started_{false};
     bool probe_finished_{false};
@@ -861,6 +990,8 @@ private:
     std::array<double, kJoints> effort_{};
 
     std::array<double, kJoints> command_effort_{};
+    std::array<std::array<double,kJoints>,4> native_cmd_{};
+    double gain_time_{0.0};
 
     UNITREE_LEGGED_SDK::LowCmd command_{};
 

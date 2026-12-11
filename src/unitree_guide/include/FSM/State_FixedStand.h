@@ -19,8 +19,8 @@ private:
     float _targetPos[12] = {0.0, 0.67, -1.3, 0.0, 0.67, -1.3, 
                             0.0, 0.67, -1.3, 0.0, 0.67, -1.3};
     float _startPos[12];
-    float _duration = 1000;   //steps
-    float _percent = 0;       //%
+    float _duration = 1000;   // control steps
+    float _percent = 0;       // 0..1 progress of the stand-up
 };
 
 #endif  // FIXEDSTAND_H

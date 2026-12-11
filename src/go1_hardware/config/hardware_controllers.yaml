@@ -10,11 +10,15 @@ controller_manager:
 go1_effort_controller:
   ros__parameters:
     invalid_command_is_nan: true
+    native_position: true
     # Start soft and low. All three can be changed live, e.g.
     #   ros2 param set /go1_effort_controller kp_scale 0.5   (use 0.5, not 1)
-    kp_scale: 0.3
-    kd_scale: 0.3
-    torque_limit: 1.0   # Nm, operating limit; the launch's test_torque_limit is the hard ceiling
+    kp_scale: 1.0
+    kd_scale: 1.0
+    torque_limit: 12.0   # Nm, matches the next requested test cap; native position mode uses test_torque_limit
+    # Latch into pure damping if any joint exceeds this speed (rad/s). Restart the
+    # controller to clear. 0 disables.
+    max_joint_speed: 8.0
     joints:
       - FR_hip_joint
       - FR_thigh_joint

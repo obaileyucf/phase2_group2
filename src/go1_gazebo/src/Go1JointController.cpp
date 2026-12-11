@@ -39,12 +39,16 @@ public:
     CallbackReturn on_init() override{
         auto_declare<std::vector<std::string>>("joints", {});
         auto_declare<bool>("invalid_command_is_nan", false);
+        auto_declare<bool>("native_position", false);
         // Scale the commanded Kp/Kd before the servo law. 1.0 keeps Gazebo behavior.
         auto_declare<double>("kp_scale", 1.0);
         auto_declare<double>("kd_scale", 1.0);
         // Operating torque limit in Nm. 0 means "joint limits only" (Gazebo default).
         // kp_scale, kd_scale and torque_limit can be changed live with `ros2 param set`.
         auto_declare<double>("torque_limit", 0.0);
+        // Over-speed guard in rad/s. If any joint exceeds it, the controller latches into
+        // pure damping (no position term) until it is deactivated. 0 disables the guard.
+        auto_declare<double>("max_joint_speed", 0.0);
         return CallbackReturn::SUCCESS;
     }
 
@@ -53,6 +57,7 @@ public:
             controller_interface::interface_configuration_type::INDIVIDUAL, {}};
         for(const auto &joint : _joints){
             config.names.push_back(joint + "/effort");
+            if (_native) for (auto name : {"position", "velocity", "kp", "kd"}) config.names.push_back(joint + "/" + name);
         }
         return config;
     }
@@ -69,6 +74,7 @@ public:
 
     CallbackReturn on_configure(const rclcpp_lifecycle::State &) override{
         const auto node = get_node();
+        _native = node->get_parameter("native_position").as_bool();
         _joints = node->get_parameter("joints").as_string_array();
         _invalidCommandIsNan = node->get_parameter("invalid_command_is_nan").as_bool();
         const double kpScale = node->get_parameter("kp_scale").as_double();
@@ -77,6 +83,11 @@ public:
         if(!validScale(kpScale) || !validScale(kdScale) || !validTorqueLimit(torqueLimit)){
             RCLCPP_ERROR(node->get_logger(),
                 "kp_scale and kd_scale must be finite in [0, 1]; torque_limit finite in [0, 35.55].");
+            return CallbackReturn::ERROR;
+        }
+        _maxJointSpeed = node->get_parameter("max_joint_speed").as_double();
+        if(!std::isfinite(_maxJointSpeed) || _maxJointSpeed < 0.0){
+            RCLCPP_ERROR(node->get_logger(), "max_joint_speed must be finite and >= 0.");
             return CallbackReturn::ERROR;
         }
         _kpScale.store(kpScale);
@@ -147,17 +158,28 @@ public:
         _position.clear();
         _velocity.clear();
         _command.writeFromNonRT(Command{});
+        _overspeed.store(false);
         const bool ordered = controller_interface::get_ordered_interfaces(
             command_interfaces_, _joints, "effort", _effort)
             && controller_interface::get_ordered_interfaces(
                 state_interfaces_, _joints, "position", _position)
             && controller_interface::get_ordered_interfaces(
                 state_interfaces_, _joints, "velocity", _velocity);
-        return ordered ? CallbackReturn::SUCCESS : CallbackReturn::ERROR;
+        bool native_ok = true;
+        if (_native) {
+            const std::array<const char*,4> names{"position","velocity","kp","kd"};
+            for (size_t k=0;k<4;++k) {
+                _nativeCmd[k].clear();
+                native_ok = controller_interface::get_ordered_interfaces(command_interfaces_, _joints, names[k], _nativeCmd[k]) && native_ok;
+            }
+        }
+        return ordered && native_ok ? CallbackReturn::SUCCESS : CallbackReturn::ERROR;
     }
 
     CallbackReturn on_deactivate(const rclcpp_lifecycle::State &) override{
         bool released = true;
+        if (_native) for(auto &group : _nativeCmd) for(auto &joint : group)
+            if(!joint.get().set_value(std::numeric_limits<double>::quiet_NaN())) released=false;
         for(auto &joint : _effort){
             if(!joint.get().set_value(inactiveEffort())) released = false;
         }
@@ -176,11 +198,41 @@ public:
         const double kdScale = _kdScale.load(std::memory_order_relaxed);
         const double userLimit = _torqueLimit.load(std::memory_order_relaxed);
 
+        if (_native) {
+            bool valid = current;
+            for(size_t i=0;i<jointCount;++i) {
+                const auto q=_position[i].get().get_optional(), dq=_velocity[i].get().get_optional();
+                valid = valid && q && dq && std::isfinite(*q) && std::isfinite(*dq);
+                if(dq && std::abs(*dq)>2.0) _overspeed.store(true);
+            }
+            valid = valid && !_overspeed.load();
+            for(size_t i=0;i<jointCount;++i) {
+                const double *t=command.targets.data()+i*fieldsPerJoint;
+                const double nan=std::numeric_limits<double>::quiet_NaN();
+                const std::array<double,4> v{t[0],t[1],kpScale*t[2],kdScale*t[3]};
+                for(size_t k=0;k<4;++k) (void)_nativeCmd[k][i].get().set_value(valid?v[k]:nan);
+                (void)_effort[i].get().set_value(valid?0.0:nan); // commissioning: no feedforward
+            }
+            return controller_interface::return_type::OK;
+        }
         for(std::size_t i = 0; i < jointCount; ++i){
             const auto q = _position[i].get().get_optional();
             const auto dq = _velocity[i].get().get_optional();
             double effort = inactiveEffort();
-            if(current && q && dq && std::isfinite(*q) && std::isfinite(*dq)){
+            if(current && q && dq && std::isfinite(*q) && std::isfinite(*dq)
+                    && _maxJointSpeed > 0.0 && std::abs(*dq) > _maxJointSpeed){
+                _overspeed.store(true, std::memory_order_relaxed);
+            }
+            if(_overspeed.load(std::memory_order_relaxed) && q && dq
+                    && std::isfinite(*q) && std::isfinite(*dq)){
+                // Latched fault: damp the joint, never drive it.
+                double limit = limits[i % limits.size()];
+                if(userLimit > 0.0){
+                    limit = std::min(limit, userLimit);
+                }
+                effort = std::clamp(-kOverspeedDamping * *dq, -limit, limit);
+            }
+            else if(current && q && dq && std::isfinite(*q) && std::isfinite(*dq)){
                 // Unitree's servo law evaluated on the current Gazebo physics step.
                 const double *target = command.targets.data() + i * fieldsPerJoint;
                 const double torque = target[4] + kpScale * target[2] * (target[0] - *q)
@@ -203,6 +255,8 @@ private:
         return _invalidCommandIsNan ? std::numeric_limits<double>::quiet_NaN() : 0.0;
     }
 
+    bool _native{false};
+    std::array<std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>>,4> _nativeCmd;
     bool _invalidCommandIsNan{false};
     static bool validScale(double value){
         return std::isfinite(value) && value >= 0.0 && value <= 1.0;
@@ -211,6 +265,9 @@ private:
         return std::isfinite(value) && value >= 0.0 && value <= 35.55;
     }
 
+    static constexpr double kOverspeedDamping = 2.0;  // Nm*s/rad
+    double _maxJointSpeed{0.0};
+    std::atomic<bool> _overspeed{false};
     std::atomic<double> _kpScale{1.0};
     std::atomic<double> _kdScale{1.0};
     std::atomic<double> _torqueLimit{0.0};

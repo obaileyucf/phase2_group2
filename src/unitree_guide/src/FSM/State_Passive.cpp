@@ -43,6 +43,12 @@ FSMStateName State_Passive::checkChange(){
     if(_lowState->userCmd == UserCommand::L2_A){
         return FSMStateName::FIXEDSTAND;
     }
+    else if(_lowState->userCmd == UserCommand::STAND_UP){
+        return FSMStateName::STANDUP;
+    }
+    else if(_ctrlComp->ctrlPlatform == CtrlPlatform::GAZEBO && _lowState->userCmd == UserCommand::STAND_DOWN){
+        return FSMStateName::STANDDOWN;
+    }
     else{
         return FSMStateName::PASSIVE;
     }

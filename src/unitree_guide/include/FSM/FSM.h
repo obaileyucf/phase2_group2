@@ -7,6 +7,8 @@
 // FSM States
 #include "FSM/FSMState.h"
 #include "FSM/State_FixedStand.h"
+#include "FSM/State_StandUp.h"
+#include "FSM/State_StandDown.h"
 #include "FSM/State_Passive.h"
 #include "FSM/State_FreeStand.h"
 #include "FSM/State_Trotting.h"
@@ -23,6 +25,8 @@ struct FSMStateList{
     FSMState *invalid;
     State_Passive *passive;
     State_FixedStand *fixedStand;
+    State_StandUp *standUp;
+    State_StandDown *standDown;
     State_FreeStand *freeStand;
     State_Trotting *trotting;
     State_BalanceTest *balanceTest;
@@ -36,6 +40,8 @@ struct FSMStateList{
         delete invalid;
         delete passive;
         delete fixedStand;
+        delete standUp;
+        delete standDown;
         delete freeStand;
         delete trotting;
         delete balanceTest;

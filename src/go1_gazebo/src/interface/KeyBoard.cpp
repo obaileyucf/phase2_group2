@@ -33,6 +33,10 @@ UserCommand KeyBoard::checkCmd(){
         return UserCommand::L2_X;
     case '4':
         return UserCommand::START;
+    case '6':
+        return UserCommand::STAND_UP;
+    case '7':
+        return UserCommand::STAND_DOWN;
 #ifdef COMPILE_WITH_MOVE_BASE
     case '5':
         return UserCommand::L2_Y;

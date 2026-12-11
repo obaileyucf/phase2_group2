@@ -4,8 +4,12 @@
 **********************************************************************/
 
 #include <chrono>
+#include <iomanip>
+#include <iostream>
 #include <memory>
+#include <sched.h>
 #include <string>
+#include <unistd.h>
 
 #include <rclcpp/create_timer.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -14,6 +18,17 @@
 #include "Gait/GaitProfile.h"
 #include "control/ControlFrame.h"
 #include "interface/IOROS.h"
+#include "interface/IOSDKDirect.h"
+
+namespace {
+void setProcessScheduler() {
+    sched_param param{};
+    param.sched_priority = sched_get_priority_max(SCHED_FIFO);
+    if (sched_setscheduler(getpid(), SCHED_FIFO, &param) == -1) {
+        std::cout << "[ERROR] Function setProcessScheduler failed." << std::endl;
+    }
+}
+}
 
 int main(int argc, char **argv)
 {
@@ -82,13 +97,28 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    if (platform == "real") {
+        setProcessScheduler();
+        std::cout << std::fixed << std::setprecision(3);
+        std::cout << "Selected gait: " << gait << std::endl;
+    }
+
     // Use wall time on hardware unless explicitly overridden. Gazebo continues
     // to use /clock by default.
     const auto &overrides = node->get_node_parameters_interface()->get_parameter_overrides();
     if (overrides.find("use_sim_time") == overrides.end()) {
         node->set_parameter(rclcpp::Parameter("use_sim_time", platform != "real"));
     }
-    auto *ioInter = new IOROS(node);
+    std::unique_ptr<IOROS> rosIo;
+    std::unique_ptr<IOSDKDirect> sdkIo;
+    IOInterface *ioInter = nullptr;
+    if (platform == "real") {
+        sdkIo = std::make_unique<IOSDKDirect>();
+        ioInter = sdkIo.get();
+    } else {
+        rosIo = std::make_unique<IOROS>(node);
+        ioInter = rosIo.get();
+    }
 
     CtrlComponents ctrlComp(ioInter, node, profile);
 
@@ -112,7 +142,7 @@ int main(int argc, char **argv)
 
     RCLCPP_INFO(
         node->get_logger(),
-        "Gait: %s | 2: stand | 4: start gait | W/S: forward/back | Space: stop | 1: passive",
+        "Gait: %s | 6: stand up | 7: stand down | 2: stand | 4: start gait | W/S: forward/back | Space: stop | 1: passive",
         profile.stateName
     );
 
@@ -124,13 +154,18 @@ int main(int argc, char **argv)
         {
             const auto now = node->now();
 
-            if (ioInter->ready(now))
+            if (sdkIo) {
+                sdkIo->pollFeedback();
+                if (sdkIo->ready()) ctrlFrame.run(now.seconds());
+                else sdkIo->sendPassiveHeartbeat();
+            }
+            else if (rosIo->ready(now))
             {
                 ctrlFrame.run(now.seconds());
             }
             else
             {
-                if (platform == "gazebo") ioInter->sendZeroCommand();
+                rosIo->sendZeroCommand();
                 RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000,
                     "Waiting for fresh joint and IMU feedback; keyboard state transitions are paused.");
             }

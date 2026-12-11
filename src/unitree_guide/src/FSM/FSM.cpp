@@ -10,6 +10,8 @@ FSM::FSM(CtrlComponents *ctrlComp)
     _stateList.invalid = nullptr;
     _stateList.passive = new State_Passive(_ctrlComp);
     _stateList.fixedStand = new State_FixedStand(_ctrlComp);
+    _stateList.standUp = new State_StandUp(_ctrlComp);
+    _stateList.standDown = new State_StandDown(_ctrlComp);
     _stateList.freeStand = new State_FreeStand(_ctrlComp);
     _stateList.trotting = new State_Trotting(_ctrlComp);
     _stateList.balanceTest = new State_BalanceTest(_ctrlComp);
@@ -71,6 +73,12 @@ FSMState* FSM::getNextState(FSMStateName stateName){
         break;
     case FSMStateName::FIXEDSTAND:
         return _stateList.fixedStand;
+        break;
+    case FSMStateName::STANDUP:
+        return _stateList.standUp;
+        break;
+    case FSMStateName::STANDDOWN:
+        return _stateList.standDown;
         break;
     case FSMStateName::FREESTAND:
         return _stateList.freeStand;
