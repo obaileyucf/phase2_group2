@@ -20,6 +20,9 @@ def setup(context):
             "FASTDDS_DEFAULT_PROFILES_FILE": os.path.join(hardware_share, "config", "local_dds.xml"),
             "FASTRTPS_DEFAULT_PROFILES_FILE": os.path.join(hardware_share, "config", "local_dds.xml"),
         }
+    motor_side_pd = LaunchConfiguration("motor_side_pd").perform(context).lower()
+    if motor_side_pd not in ("true", "false"):
+        raise RuntimeError("motor_side_pd must be true or false")
     robot_ip = LaunchConfiguration("robot_ip").perform(context)
     allow_actuation = LaunchConfiguration("allow_actuation").perform(context)
     activate_hardware = LaunchConfiguration("activate_hardware").perform(context).lower() == "true"
@@ -31,12 +34,15 @@ def setup(context):
         os.path.join(description_share, "xacro", "robot.xacro"),
         mappings={
             "HARDWARE": "true",
+            "MOTOR_SIDE_PD": motor_side_pd,
             "ROBOT_IP": robot_ip,
             "ALLOW_ACTUATION": allow_actuation,
             "TEST_TORQUE_LIMIT": LaunchConfiguration("test_torque_limit").perform(context),
         },
     ).toxml()
-    params = os.path.join(hardware_share, "config", "hardware_controllers.yaml")
+    params = os.path.join(hardware_share, "config",
+                          "hardware_impedance_controllers.yaml" if motor_side_pd == "true"
+                          else "hardware_controllers.yaml")
 
     nodes = [
         Node(
@@ -76,6 +82,8 @@ def setup(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("motor_side_pd", default_value="false",
+                              description="Experimental motor-side impedance path; default retains effort control."),
         DeclareLaunchArgument("local_ros", default_value="false",
                               description="Use loopback Fast DDS for ROS nodes on this computer (helps WSL mirrored networking)."),
         DeclareLaunchArgument("test_torque_limit", default_value="0.5",

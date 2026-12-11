@@ -1,0 +1,31 @@
+controller_manager:
+  ros__parameters:
+    update_rate: 500
+    use_sim_time: false
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+    go1_effort_controller:
+      type: unitree_guide/Go1JointController
+
+go1_effort_controller:
+  ros__parameters:
+    invalid_command_is_nan: true
+    motor_side_pd: true
+    # Experimental impedance mode: retain baseline gains and limits for comparison.
+    # Tune only after supported validation; do not copy unverified gains.
+    kp_scale: 0.3
+    kd_scale: 0.3
+    torque_limit: 1.0   # Nm, host estimate; the hardware independently bounds its estimated PD + feedforward demand
+    joints:
+      - FR_hip_joint
+      - FR_thigh_joint
+      - FR_calf_joint
+      - FL_hip_joint
+      - FL_thigh_joint
+      - FL_calf_joint
+      - RR_hip_joint
+      - RR_thigh_joint
+      - RR_calf_joint
+      - RL_hip_joint
+      - RL_thigh_joint
+      - RL_calf_joint

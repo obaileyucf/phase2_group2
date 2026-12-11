@@ -18,6 +18,7 @@
 #include "sensor_msgs/msg/imu.hpp"
 
 #include "unitree_legged_sdk/unitree_legged_sdk.h"
+#include "unitree_legged_sdk/go1_const.h"
 
 namespace go1_hardware
 {
@@ -74,6 +75,7 @@ public:
             return hardware_interface::CallbackReturn::ERROR;
         }
 
+        motor_side_pd_ = info_.joints[0].command_interfaces.size() == 5;
         for (std::size_t i = 0; i < kJoints; ++i)
         {
             const auto &joint = info_.joints[i];
@@ -92,18 +94,16 @@ public:
                 return hardware_interface::CallbackReturn::ERROR;
             }
 
-            if (
-                joint.command_interfaces.size() != 1 ||
-                joint.command_interfaces[0].name !=
-                    hardware_interface::HW_IF_EFFORT
-            )
+            const auto has_command = [&joint](const char *name){
+                return std::any_of(joint.command_interfaces.begin(), joint.command_interfaces.end(),
+                    [name](const auto &interface){ return interface.name == name; });
+            };
+            if (joint.command_interfaces.size() != (motor_side_pd_ ? 5u : 1u) ||
+                !has_command("effort") || (motor_side_pd_ &&
+                 (!has_command("position") || !has_command("velocity") ||
+                  !has_command("kp") || !has_command("kd"))))
             {
-                RCLCPP_ERROR(
-                    logger_,
-                    "Joint %s requires one effort command interface.",
-                    joint.name.c_str()
-                );
-
+                RCLCPP_ERROR(logger_, "Joint %s has incorrect command interfaces.", joint.name.c_str());
                 return hardware_interface::CallbackReturn::ERROR;
             }
 
@@ -323,7 +323,7 @@ public:
 
         invalidate_feedback();
 
-        command_effort_.fill(std::numeric_limits<double>::quiet_NaN());
+        invalidate_commands();
 
         active_ = true;
         // Probe is one-shot per plugin instance, including across reactivation.
@@ -333,6 +333,7 @@ public:
             "Go1 hardware interface activated."
         );
 
+        RCLCPP_INFO(logger_, "Motor command mode: %s", motor_side_pd_ ? "impedance" : "effort");
         if (allow_actuation_)
             RCLCPP_WARN(logger_, "Motor transmission requires fresh feedback and finite controller efforts.");
         else if (allow_udp_initialization_)
@@ -353,7 +354,7 @@ public:
         active_ = false;
         if (probe_started_) probe_finished_ = true;
 
-        command_effort_.fill(std::numeric_limits<double>::quiet_NaN());
+        invalidate_commands();
 
         invalidate_feedback();
 
@@ -412,7 +413,7 @@ public:
         std::vector<hardware_interface::CommandInterface>
             interfaces;
 
-        interfaces.reserve(kJoints);
+        interfaces.reserve(kJoints * (motor_side_pd_ ? 5 : 1));
 
         for (std::size_t i = 0; i < kJoints; ++i)
         {
@@ -421,6 +422,13 @@ public:
                 hardware_interface::HW_IF_EFFORT,
                 &command_effort_[i]
             );
+            if (motor_side_pd_)
+            {
+                interfaces.emplace_back(info_.joints[i].name, "position", &command_position_[i]);
+                interfaces.emplace_back(info_.joints[i].name, "velocity", &command_velocity_[i]);
+                interfaces.emplace_back(info_.joints[i].name, "kp", &command_kp_[i]);
+                interfaces.emplace_back(info_.joints[i].name, "kd", &command_kd_[i]);
+            }
         }
 
         return interfaces;
@@ -583,17 +591,23 @@ public:
         using Return = hardware_interface::return_type;
         if (active_ && imu_node_)
         {
-            const bool valid = std::all_of(
-                command_effort_.begin(),
-                command_effort_.end(),
-                [](double value)
+            const bool valid = commands_finite();
+            if (motor_side_pd_ && valid && state_received_ &&
+                std::chrono::steady_clock::now() - last_state_time_ < std::chrono::milliseconds(100))
+            {
+                UNITREE_LEGGED_SDK::LowCmd preview = command_;
+                if (prepare_impedance(preview))
                 {
-                    return std::isfinite(value);
-                });
+                    const auto &m = preview.motorCmd[0];
+                    RCLCPP_INFO_THROTTLE(logger_, *imu_node_->get_clock(), 2000,
+                        "Impedance preview FR hip: q=%.4f dq=%.4f Kp=%.4f Kd=%.4f tau_ff=%.4f | tx=%s",
+                        m.q, m.dq, m.Kp, m.Kd, m.tau, allow_actuation_ ? "enabled" : "disabled");
+                }
+            }
 
             RCLCPP_INFO_THROTTLE(
                 logger_, *imu_node_->get_clock(), 2000,
-                "Controller input | Feedback: %s | Efforts: %s | "
+                "Controller input | Feedback: %s | Commands: %s | "
                 "FR=[%.3f, %.3f, %.3f] | "
                 "FL=[%.3f, %.3f, %.3f] | "
                 "RR=[%.3f, %.3f, %.3f] | "
@@ -618,11 +632,11 @@ public:
             const bool fresh = state_received_ &&
                 std::chrono::steady_clock::now() - last_state_time_ <
                     std::chrono::milliseconds(100);
-            const bool finite = std::all_of(
-                command_effort_.begin(), command_effort_.end(),
-                [](double value) { return std::isfinite(value); });
+            const bool finite = commands_finite();
             if (transmission_fault_)
             {
+                // A pre-transmission validation fault must never start motor output.
+                if (motor_side_pd_ && !transmission_started_) return Return::OK;
                 RCLCPP_ERROR_THROTTLE(logger_, *imu_node_->get_clock(), 2000,
                     "Fault latched: holding MCU damping, controller output ignored. "
                     "Stop the launch to release.");
@@ -647,17 +661,33 @@ public:
                 return Return::OK;
             }
             if (!udp_) return Return::ERROR;
-            constexpr std::array<double, 3> limits{23.7, 23.7, 35.55};
-            for (std::size_t i = 0; i < kJoints; ++i)
+            if (motor_side_pd_)
             {
-                auto &motor = command_.motorCmd[i];
-                motor.mode = 0x0A;
-                motor.q = UNITREE_LEGGED_SDK::PosStopF;
-                motor.dq = UNITREE_LEGGED_SDK::VelStopF;
-                motor.Kp = 0.0;
-                motor.Kd = 0.0;
-                const double limit = std::min(test_torque_limit_, limits[i % 3]);
-                motor.tau = std::clamp(command_effort_[i], -limit, limit);
+                // Construct a complete packet first. Never transmit partial commands.
+                auto next = command_;
+                if (!prepare_impedance(next))
+                {
+                    transmission_fault_ = true;
+                    RCLCPP_ERROR(logger_, "Impedance command rejected; fault latched. Use physical cutoff if needed.");
+                    if (transmission_started_ && !hold_damping()) return Return::ERROR;
+                    return Return::OK;
+                }
+                command_ = next;
+            }
+            else
+            {
+                constexpr std::array<double, 3> limits{23.7, 23.7, 35.55};
+                for (std::size_t i = 0; i < kJoints; ++i)
+                {
+                    auto &motor = command_.motorCmd[i];
+                    motor.mode = 0x0A;
+                    motor.q = UNITREE_LEGGED_SDK::PosStopF;
+                    motor.dq = UNITREE_LEGGED_SDK::VelStopF;
+                    motor.Kp = 0.0;
+                    motor.Kd = 0.0;
+                    const double limit = std::min(test_torque_limit_, limits[i % 3]);
+                    motor.tau = std::clamp(command_effort_[i], -limit, limit);
+                }
             }
             if (!transmission_started_) log_motor_snapshot("First motor transmission");
             if (udp_->SetSend(command_) < 0 || udp_->Send() < 0)
@@ -704,6 +734,69 @@ public:
     }
 
 private:
+    void invalidate_commands()
+    {
+        const auto nan = std::numeric_limits<double>::quiet_NaN();
+        command_effort_.fill(nan);
+        command_position_.fill(nan);
+        command_velocity_.fill(nan);
+        command_kp_.fill(nan);
+        command_kd_.fill(nan);
+    }
+
+    bool commands_finite() const
+    {
+        const auto finite = [](const auto &a){
+            return std::all_of(a.begin(), a.end(), [](double v){ return std::isfinite(v); });
+        };
+        return finite(command_effort_) && (!motor_side_pd_ ||
+            (finite(command_position_) && finite(command_velocity_) &&
+             finite(command_kp_) && finite(command_kd_)));
+    }
+
+    bool prepare_impedance(UNITREE_LEGGED_SDK::LowCmd &next)
+    {
+        using namespace UNITREE_LEGGED_SDK;
+        // Conservative intersection of SDK and existing URDF position limits.
+        constexpr std::array<double, 3> lo{-0.863, go1_Thigh_min, go1_Calf_min};
+        constexpr std::array<double, 3> hi{0.863, go1_Thigh_max, -0.888};
+        constexpr std::array<double, 3> vmax{30.1, 30.1, 20.06};
+        constexpr std::array<double, 3> limits{23.7, 23.7, 35.55};
+        // Do not accept simulation-sized gains on the hardware path.
+        constexpr std::array<double, 3> kpmax{60.0, 40.0, 80.0};
+        constexpr std::array<double, 3> kdmax{5.0, 4.0, 7.0};
+        if (!commands_finite() || !state_received_) return false;
+        for (std::size_t i = 0; i < kJoints; ++i)
+        {
+            const auto j = i % 3;
+            const double q = command_position_[i], dq = command_velocity_[i];
+            const double kp = command_kp_[i], kd = command_kd_[i], ff = command_effort_[i];
+            if (!std::isfinite(position_[i]) || !std::isfinite(velocity_[i]) ||
+                kp < 0.0 || kd < 0.0 || kp > kpmax[j] || kd > kdmax[j] ||
+                (kp > 0.0 && (q < lo[j] || q > hi[j])) || std::abs(dq) > vmax[j])
+            {
+                RCLCPP_ERROR_THROTTLE(logger_, *imu_node_->get_clock(), 2000,
+                    "Rejected %s impedance target: q=%.4f dq=%.4f kp=%.4f kd=%.4f",
+                    kMotorOrder[i], q, dq, kp, kd);
+                return false;
+            }
+            // Independent hardware-side estimate; scale all three torque terms.
+            // Actual MCU torque can differ as feedback changes between packets.
+            const double demand = std::abs(kp * (q - position_[i])) +
+                std::abs(kd * (dq - velocity_[i])) + std::abs(ff);
+            const double limit = std::min(test_torque_limit_, limits[j]);
+            if (!std::isfinite(demand)) return false;
+            const double scale = demand > limit ? limit / demand : 1.0;
+            auto &motor = next.motorCmd[i];
+            motor.mode = 0x0A;
+            motor.q = kp > 0.0 ? static_cast<float>(q) : PosStopF;
+            motor.dq = kd > 0.0 ? static_cast<float>(dq) : VelStopF;
+            motor.Kp = static_cast<float>(kp * scale);
+            motor.Kd = static_cast<float>(kd * scale);
+            motor.tau = static_cast<float>(ff * scale);
+        }
+        return true;
+    }
 
     // Fault state: keep the MCU in damping (Kp = 0, Kd > 0, tau = 0) instead of going
     // silent. Same idea as unitree_guide's real-robot passive state (Kd = 3).
@@ -734,9 +827,11 @@ private:
         {
             const auto &motor = state_.motorState[i];
             RCLCPP_WARN(logger_,
-                "%s mode=%u q=%.6f dq=%.6f tau_est=%.6f target_tau=%.6f temperature=%d",
+                "%s mode=%u q=%.6f dq=%.6f tau_est=%.6f target_q=%.6f target_dq=%.6f Kp=%.6f Kd=%.6f target_tau=%.6f temperature=%d",
                 kMotorOrder[i], static_cast<unsigned>(motor.mode), motor.q, motor.dq,
-                motor.tauEst, command_.motorCmd[i].tau, static_cast<int>(motor.temperature));
+                motor.tauEst, command_.motorCmd[i].q, command_.motorCmd[i].dq,
+                command_.motorCmd[i].Kp, command_.motorCmd[i].Kd,
+                command_.motorCmd[i].tau, static_cast<int>(motor.temperature));
         }
     }
 
@@ -860,7 +955,9 @@ private:
 
     std::array<double, kJoints> effort_{};
 
+    bool motor_side_pd_{false};
     std::array<double, kJoints> command_effort_{};
+    std::array<double, kJoints> command_position_{}, command_velocity_{}, command_kp_{}, command_kd_{};
 
     UNITREE_LEGGED_SDK::LowCmd command_{};
 

@@ -39,6 +39,7 @@ public:
     CallbackReturn on_init() override{
         auto_declare<std::vector<std::string>>("joints", {});
         auto_declare<bool>("invalid_command_is_nan", false);
+        auto_declare<bool>("motor_side_pd", false);
         // Scale the commanded Kp/Kd before the servo law. 1.0 keeps Gazebo behavior.
         auto_declare<double>("kp_scale", 1.0);
         auto_declare<double>("kd_scale", 1.0);
@@ -53,6 +54,10 @@ public:
             controller_interface::interface_configuration_type::INDIVIDUAL, {}};
         for(const auto &joint : _joints){
             config.names.push_back(joint + "/effort");
+            if(_motorSidePd){
+                for(const auto *field : {"position", "velocity", "kp", "kd"})
+                    config.names.push_back(joint + "/" + field);
+            }
         }
         return config;
     }
@@ -71,6 +76,11 @@ public:
         const auto node = get_node();
         _joints = node->get_parameter("joints").as_string_array();
         _invalidCommandIsNan = node->get_parameter("invalid_command_is_nan").as_bool();
+        _motorSidePd = node->get_parameter("motor_side_pd").as_bool();
+        if(_motorSidePd && !_invalidCommandIsNan){
+            RCLCPP_ERROR(node->get_logger(), "Motor-side PD requires NaN invalid commands.");
+            return CallbackReturn::ERROR;
+        }
         const double kpScale = node->get_parameter("kp_scale").as_double();
         const double kdScale = node->get_parameter("kd_scale").as_double();
         const double torqueLimit = node->get_parameter("torque_limit").as_double();
@@ -91,6 +101,11 @@ public:
                 result.successful = true;
                 for(const auto &param : params){
                     const auto &name = param.get_name();
+                    if(name == "motor_side_pd" || (_motorSidePd && name == "invalid_command_is_nan")){
+                        result.successful = false;
+                        result.reason = "Restart controller to change command interfaces or fault policy.";
+                        return result;
+                    }
                     if(name != "kp_scale" && name != "kd_scale" && name != "torque_limit"){
                         continue;
                     }
@@ -133,6 +148,7 @@ public:
                         !std::all_of(msg.data.begin(), msg.data.end(), [](double value){
                             return std::isfinite(value);
                         })){
+                    if(_motorSidePd) _command.writeFromNonRT(Command{});
                     return;
                 }
                 std::copy(msg.data.begin(), msg.data.end(), command.targets.begin());
@@ -144,19 +160,28 @@ public:
 
     CallbackReturn on_activate(const rclcpp_lifecycle::State &) override{
         _effort.clear();
+        for(auto &field : _impedance) field.clear();
         _position.clear();
         _velocity.clear();
         _command.writeFromNonRT(Command{});
-        const bool ordered = controller_interface::get_ordered_interfaces(
+        bool ordered = controller_interface::get_ordered_interfaces(
             command_interfaces_, _joints, "effort", _effort)
             && controller_interface::get_ordered_interfaces(
                 state_interfaces_, _joints, "position", _position)
             && controller_interface::get_ordered_interfaces(
                 state_interfaces_, _joints, "velocity", _velocity);
+        if(_motorSidePd){
+            for(std::size_t f = 0; f < _impedance.size(); ++f){
+                ordered = controller_interface::get_ordered_interfaces(
+                    command_interfaces_, _joints, impedanceFields[f], _impedance[f]) && ordered;
+            }
+            if(ordered) ordered = invalidateImpedance();
+        }
         return ordered ? CallbackReturn::SUCCESS : CallbackReturn::ERROR;
     }
 
     CallbackReturn on_deactivate(const rclcpp_lifecycle::State &) override{
+        if(_motorSidePd) return invalidateImpedance() ? CallbackReturn::SUCCESS : CallbackReturn::ERROR;
         bool released = true;
         for(auto &joint : _effort){
             if(!joint.get().set_value(inactiveEffort())) released = false;
@@ -175,6 +200,45 @@ public:
         const double kpScale = _kpScale.load(std::memory_order_relaxed);
         const double kdScale = _kdScale.load(std::memory_order_relaxed);
         const double userLimit = _torqueLimit.load(std::memory_order_relaxed);
+
+        if(_motorSidePd){
+            // Keep all five fields; use a host-side estimate only to reduce gains
+            // and feedforward within the existing operating limit. This is NOT
+            // a hard bound on MCU torque between host feedback samples.
+            if(!current){
+                (void)invalidateImpedance();
+                return controller_interface::return_type::OK;
+            }
+            std::array<std::array<double, fieldsPerJoint>, jointCount> out{};
+            for(std::size_t i = 0; i < jointCount; ++i){
+                const auto q = _position[i].get().get_optional();
+                const auto dq = _velocity[i].get().get_optional();
+                const double *target = command.targets.data() + i * fieldsPerJoint;
+                if(!q || !dq || !std::isfinite(*q) || !std::isfinite(*dq) ||
+                   target[2] < 0.0 || target[3] < 0.0){
+                    (void)invalidateImpedance();
+                    return controller_interface::return_type::OK;
+                }
+                const double kp = kpScale * target[2], kd = kdScale * target[3];
+                const double demand = std::abs(kp * (target[0] - *q)) +
+                    std::abs(kd * (target[1] - *dq)) + std::abs(target[4]);
+                const double limit = userLimit > 0.0 ? std::min(limits[i % 3], userLimit) : limits[i % 3];
+                if(!std::isfinite(demand)){
+                    (void)invalidateImpedance();
+                    return controller_interface::return_type::OK;
+                }
+                const double scale = demand > limit ? limit / demand : 1.0;
+                out[i] = {target[0], target[1], kp * scale, kd * scale, target[4] * scale};
+            }
+            bool ok = true;
+            for(std::size_t i = 0; i < jointCount; ++i){
+                for(std::size_t f = 0; f < _impedance.size(); ++f)
+                    if(!_impedance[f][i].get().set_value(out[i][f])) ok = false;
+                if(!_effort[i].get().set_value(out[i][4])) ok = false;
+            }
+            if(!ok) (void)invalidateImpedance();
+            return controller_interface::return_type::OK;
+        }
 
         for(std::size_t i = 0; i < jointCount; ++i){
             const auto q = _position[i].get().get_optional();
@@ -199,6 +263,18 @@ public:
     }
 
 private:
+    bool invalidateImpedance(){
+        bool ok = true;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        for(auto &joint : _effort) if(!joint.get().set_value(nan)) ok = false;
+        for(auto &field : _impedance)
+            for(auto &joint : field) if(!joint.get().set_value(nan)) ok = false;
+        return ok;
+    }
+    bool _motorSidePd{false};
+    static constexpr std::array<const char *, 4> impedanceFields{"position", "velocity", "kp", "kd"};
+    std::array<std::vector<std::reference_wrapper<hardware_interface::LoanedCommandInterface>>, 4> _impedance;
+
     double inactiveEffort() const{
         return _invalidCommandIsNan ? std::numeric_limits<double>::quiet_NaN() : 0.0;
     }
